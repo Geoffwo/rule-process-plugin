@@ -276,8 +276,8 @@ function streamWriterXlsx(path) {
 }
 
 module.exports = {
-    name: 'mergeSheets',
-    version: '1.0.0',
+    name: 'xlsx2xlsx',
+    version: '1.3.2',
     process: writingRules,
     mode: 'stream', // 流式合并，禁止引擎全量读入内存
     description: '应用-流式-合并一个表的所有sheet列（列需要一致）',

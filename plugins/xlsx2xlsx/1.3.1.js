@@ -340,8 +340,8 @@ function streamWriterXlsx(path) {
 }
 
 module.exports = {
-    name: 'mapSettleNo',
-    version: '1.0.0',
+    name: 'xlsx2xlsx',
+    version: '1.3.1',
     process: writingRules,
     mode: 'stream', // 主文件流式读写，映射表全量载入 Map，禁止引擎全量读入主文件
     description: '应用-流式-主文件与追加表映射匹配列+追加列',
