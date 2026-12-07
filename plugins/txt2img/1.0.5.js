@@ -952,7 +952,7 @@ async function* writingRules(inputArray, outputNodeTemplate) {
 // =======================
 module.exports = {
   name: 'txt2img',
-  version: '1.0.3',
+  version: '1.0.5',
   process: writingRules,
   description: '基于 ONNX Runtime + Stable Diffusion v1.5 ONNX 实现文生图，全程离线、零第三方分词依赖（减少扩散模型运行2次（正反提示词），降低推理时间，代价内存占用增加）',
   notes: {
