@@ -170,6 +170,8 @@ rule-process-plugin/
 | xlsx2json | 1.0.1 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2json/1.0.1.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2json/1.0.1.js) |
 | xlsx2json | 1.0.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2json/1.0.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2json/1.0.0.js) |
 | xlsx2jsonl | 1.0.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2jsonl/1.0.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2jsonl/1.0.0.js) |
+| xlsx2xlsx | 1.3.5 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2xlsx/1.3.5.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2xlsx/1.3.5.js) |
+| xlsx2xlsx | 1.3.4 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2xlsx/1.3.4.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2xlsx/1.3.4.js) |
 | xlsx2xlsx | 1.3.3 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2xlsx/1.3.3.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2xlsx/1.3.3.js) |
 | xlsx2xlsx | 1.3.2 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2xlsx/1.3.2.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2xlsx/1.3.2.js) |
 | xlsx2xlsx | 1.3.1 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/xlsx2xlsx/1.3.1.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/xlsx2xlsx/1.3.1.js) |
