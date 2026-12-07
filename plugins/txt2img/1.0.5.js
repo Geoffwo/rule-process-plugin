@@ -187,7 +187,7 @@ async function* downloadWithAxios(relPath, destPath, outputNodeTemplate) {
 // 模型自动准备函数：克隆仓库 + Git LFS拉取模型大文件
 // @returns {Promise<boolean>} 模型准备结果，true=成功 false=失败
 // =======================
-async function* cloneAndPrepareModel() {
+async function* cloneAndPrepareModel(outputNodeTemplate) {
   try {
     console.log('开始准备模型...');
 
@@ -888,7 +888,7 @@ async function* writingRules(inputArray, outputNodeTemplate) {
   }
 
   // 1. 检查并准备模型文件
-  const modelReady = await cloneAndPrepareModel();
+  const modelReady = yield* cloneAndPrepareModel();
   if (!modelReady) {
     yield [{ ...outputNodeTemplate, content: '错误: 模型下载/加载失败' }];
     return;
