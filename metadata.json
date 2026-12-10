@@ -447,6 +447,14 @@
       }
     }
   },
+  "img2docx": {
+    "versions": {
+      "1.0.0": {
+        "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/img2docx/1.0.0.js",
+        "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/img2docx/1.0.0.js"
+      }
+    }
+  },
   "img2format": {
     "versions": {
       "1.0.0": {
@@ -671,11 +679,19 @@
       }
     }
   },
-  "pdf2docx": {
+  "pdf2img": {
     "versions": {
       "1.0.0": {
-        "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/pdf2docx/1.0.0.js",
-        "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/pdf2docx/1.0.0.js"
+        "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/pdf2img/1.0.0.js",
+        "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/pdf2img/1.0.0.js"
+      }
+    }
+  },
+  "pdf2img2docx": {
+    "versions": {
+      "1.0.0": {
+        "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/pdf2img2docx/1.0.0.js",
+        "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/pdf2img2docx/1.0.0.js"
       }
     }
   },
