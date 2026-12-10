@@ -149,6 +149,7 @@ rule-process-plugin/
 | opencv2base | 0.2.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/opencv2base/0.2.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/opencv2base/0.2.0.js) |
 | opencv2base | 0.1.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/opencv2base/0.1.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/opencv2base/0.1.0.js) |
 | opencv2match | 1.0.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/opencv2match/1.0.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/opencv2match/1.0.0.js) |
+| pdf2docx | 1.0.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/pdf2docx/1.0.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/pdf2docx/1.0.0.js) |
 | qrcode | 1.1.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/qrcode/1.1.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/qrcode/1.1.0.js) |
 | qrcode | 1.0.0 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/qrcode/1.0.0.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/qrcode/1.0.0.js) |
 | robotjs | 1.1.1 | [下载](https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/robotjs/1.1.1.js) | [下载](https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/robotjs/1.1.1.js) |
