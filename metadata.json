@@ -539,6 +539,14 @@
       }
     }
   },
+  "minio2upload": {
+    "versions": {
+      "1.0.0": {
+        "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/minio2upload/1.0.0.js",
+        "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/minio2upload/1.0.0.js"
+      }
+    }
+  },
   "mysql2xlsx": {
     "versions": {
       "1.0.0": {
