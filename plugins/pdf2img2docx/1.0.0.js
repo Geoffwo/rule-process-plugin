@@ -160,7 +160,7 @@ async function* writingRules(inputArray, outputNodeTemplate, ctx) {
 }
 
 module.exports = {
-    name: 'pdf2docx',
+    name: 'pdf2img2docx',
     version: '1.0.0',
     process: writingRules,
     description: '发票 PDF 合并到 Word：逐页渲染 PNG，自适应正文栏宽等比 100% 缩放合并输出单个 docx',
