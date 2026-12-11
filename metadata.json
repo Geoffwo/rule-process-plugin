@@ -212,6 +212,10 @@
       "1.3.2": {
         "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/docxBatch/1.3.2.js",
         "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/docxBatch/1.3.2.js"
+      },
+      "1.4.0": {
+        "gitee": "https://gitee.com/Geoffwo/rule-process-plugin/raw/master/plugins/docxBatch/1.4.0.js",
+        "github": "https://raw.githubusercontent.com/Geoffwo/rule-process-plugin/master/plugins/docxBatch/1.4.0.js"
       }
     }
   },
