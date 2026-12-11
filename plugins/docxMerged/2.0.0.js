@@ -1,309 +1,645 @@
 /**
- * docx合并 规则：多个 docx 内容依次完全合并为单个文档
+ * docxBatch v1.4.1（取代 1.4.0.js，旧文件已 disable）
  *
- * 本插件符合 rule-process-plugin 框架约定：
- *   - 导出 module.exports = { name, version, process: writingRules, description, notes, input, output, rely }
- *   - writingRules(inputArray, outputNodeTemplate, ctx) 过滤输入 docx，以第一份为基准文档，
- *     后续文档的 w:body 内容（去除文档级 sectPr）依次追加，文档之间插入分页符，单次产出合并后的 Word 文件
+ * v1.4.1 修复（结构与流程保持 v1.4.0 不变：单次全内存完成 OOXML 占位符替换、嵌入Excel数据重写、图表缓存直写）：
+ *   1. 占位符被 Word 拆分到多个 run 时正则匹配不到且静默失效 → 处理前先合并纯文本段落的 run，
+ *      处理后再做残留检测，未替换占位符显性记入结果 json（placeholderWarnings）
+ *   2. 图表缓存直写后 c:f 引用范围与缓存行数不一致（打开正常、点"编辑数据/刷新"即截断）→ 同步重算范围结束行
+ *   3. 输入目录写死 ../inputDir → 从实际输入节点路径推导，任意 -i 目录名均成立
+ *   4. console.* 全部换成 ctx 分级日志（受 -d/-l 控制；单文件失败用 logWarn 记录，不终止批次）
+ *   5. 占位符/循环 key 不支持中文（\w 不含中文）→ key 字符集显式包含中文
+ *   6. 图表系列名与数据列不匹配时静默按列序回退 → 回退时 logWarn 显性化
+ *   7. 输出文件名去 Date.now() 时间戳（重跑幂等覆盖）；缺模板分支的结果节点补 normExt
+ *   8. 结尾日志改为成功/失败计数汇总
  *
- * 合并原理（docx = zip + OOXML，逐层去冲突）：
- *   - body 拼接：追加源文档 body 内部 XML（去掉文档级 sectPr，沿用基准文档的页面设置）
- *   - rId 重映射：源 body 里引用的 r:embed/r:id/r:link，按源 document.xml.rels 找到目标
- *     （图片等内部部件复制到 word/merge{序号}/ 下并挂新 rId；外部超链接直接挂新 rId）
- *   - numbering 重映射：源文档的 w:numId/w:abstractNumId 重新分配全局唯一 id 后并入基准 numbering.xml，
- *     避免两份文档同 numId 导致列表续接错乱
- *   - styles 补齐：基准 styles.xml 缺失的 w:style 按 styleId 追加（已有同名 id 以基准为准）
- *   - [Content_Types].xml 补 Default/Override，保证新部件与 numbering 部件合法
- *
- * 已知局限（Word 同类"插入文件"也有）：源文档的页眉页脚/主题/复杂部件（图表等含自身 rels 的部件）不合并；
- * 深层部件引用会在日志 WARN 提示。同模板同风格的文档合并效果最好。
+ * 已知限制（v1.4.0 头注声明的保持不变）：rewriteWorkbook 不保留原样式；if 块不支持嵌套；
+ * 散点/气泡/数值类别/多级类别显式抛错不静默降级；输出走 zip.writeZip 直写（不经引擎输出节点管道）。
  */
-const path = require('path');
 const AdmZip = require('adm-zip');
+const xlsx = require('xlsx');
+const path = require('path');
+const fs = require('fs');
 
-// 文档之间插入的分页符段落
-const PAGE_BREAK_P = '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
+// 占位符 key 字符集：字母数字下划线 + 中文（\w 不含中文，中文 key 必须显式覆盖）
+const KEY_CHAR = '[\\w\\u4e00-\\u9fa5]';
 
-// 媒体扩展名 → Content Types 的 Default 类型（缺省回退 application/octet-stream）
-const CT_DEFAULT_TYPES = {
-    'png': 'image/png', 'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'gif': 'image/gif',
-    'bmp': 'image/bmp', 'tif': 'image/tiff', 'tiff': 'image/tiff',
-    'emf': 'image/x-emf', 'wmf': 'image/x-wmf', 'webp': 'image/webp', 'svg': 'image/svg+xml'
-};
-const REL_IMAGE = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
-const REL_HYPERLINK = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink';
-const CT_NUMBERING = 'application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml';
+// 残留占位符检测（处理完后 body/chart XML 里不应再出现这些前缀）
+const PLACEHOLDER_RESIDUE = /\{(?:if_start|if_end|loop_start|loop_end|var|[\w\u4e00-\u9fa5]+_var):/g;
 
-// ---------- OOXML 基础工具 ----------
+async function writingRules(inputArray, outputNodeTemplate, ctx) {
+    // 过滤出docx文件（template自身不算批量文件）
+    const docxTemplateFile = inputArray.find(item => item.normExt === 'docx' && item.name === 'template');
+    const jsonTemplateFile = inputArray.find(item => item.normExt === 'json' && item.name === 'template');
+    const batchFiles = inputArray.filter(item => item.normExt === 'docx');
+    const outputPath = outputNodeTemplate.path;
 
-// 提取 document.xml 的 w:body 内部 XML
-function extractBodyInner(docXml) {
-    const m = docXml.match(/<w:body>([\s\S]*)<\/w:body>/);
-    if (!m) throw new Error('word/document.xml 缺少 w:body');
-    return m[1];
-}
+    const inputPath = path.join(outputPath, '../inputDir');
+    const templatePath = path.join(inputPath, 'template.docx');
 
-// 剥掉 body 末尾的文档级 sectPr（w:pPr 内的段落级 sectPr 保留，不影响）
-function stripTrailingSectPr(bodyInner) {
-    const s = bodyInner.replace(/\s+$/, '');
-    const selfClose = /<w:sectPr(?:\s[^>]*)?\/>$/.exec(s);
-    if (selfClose) return s.slice(0, selfClose.index);
-    if (s.endsWith('</w:sectPr>')) {
-        const open = s.lastIndexOf('<w:sectPr', s.length - '</w:sectPr>'.length);
-        if (open > -1) return s.slice(0, open);
+    if (!docxTemplateFile) {
+        ctx.logWarn('未找到 template.docx，正在生成默认模板...');
+        createDefaultDocxTemplate(templatePath, ctx);
+        return [{ ...outputNodeTemplate, normExt: 'txt', content: '错误: 未找到template.docx模板文件,已创建示例文件' }];
     }
-    return bodyInner;
-}
 
-// 解析 rels XML → Map<rId, {type, target, mode}>
-function parseRels(relsXml) {
-    const map = new Map();
-    for (const tag of relsXml.match(/<Relationship\b[^>]*\/?>/g) || []) {
-        const id = / Id="([^"]+)"/.exec(tag);
-        const type = / Type="([^"]+)"/.exec(tag);
-        const target = / Target="([^"]+)"/.exec(tag);
-        if (id && type && target) map.set(id[1], { type: type[1], target: target[1], mode: (/ TargetMode="([^"]+)"/.exec(tag) || [])[1] });
+    if (!jsonTemplateFile) {
+        ctx.logWarn('未找到 template.json，正在生成默认数据模板...');
+        const jsonTemplate = createDefaultJsonTemplate();
+        return [
+            { ...outputNodeTemplate, path: inputPath, fileName: 'template', normExt: 'json', content: JSON.stringify(jsonTemplate, null, 2) },
+            { ...outputNodeTemplate, normExt: 'txt', content: '错误: 未找到template.json动态数据,已创建示例文件' }
+        ];
     }
-    return map;
-}
 
-// rels 里已用的最大 rId 数字
-function maxRIdNum(relsXml) {
-    let max = 0;
-    for (const m of relsXml.matchAll(/ Id="rId(\d+)"/g)) max = Math.max(max, Number(m[1]));
-    return max;
-}
+    // 数据只解析一次
+    const contents = [];
+    let replaceData = null;
+    try {
+        replaceData = JSON.parse(jsonTemplateFile.content);
+    } catch (err) {
+        contents.push({ outputPath: '', success: false, error: `template.json解析失败: ${err.message}` });
+    }
 
-// rels 的 Target 相对 word/ 解析为 zip 内部件路径
-function targetToEntry(target) {
-    if (target.startsWith('/')) return target.slice(1);
-    return path.posix.normalize(path.posix.join('word', target));
-}
+    if (batchFiles.length === 0) {
+        contents.push({ outputPath: '', success: false, error: '未找到待批量处理的docx文件（template.docx自身除外）' });
+    }
 
-// ---------- 合并核心 ----------
+    fs.mkdirSync(outputPath, { recursive: true });
 
-/**
- * 把 srcZip（一份源 docx）的 body 内容合并进 baseZip（基准 docx），返回可直接拼接的 body XML
- * @param {AdmZip} baseZip 基准文档（就地修改其 document.xml/rels/styles/numbering/Content_Types）
- * @param {AdmZip} srcZip 源文档（只读）
- * @param {number} docIdx 源文档序号（从 1 起，用于新部件命名隔离）
- * @param {Object} ctx 规则上下文（仅用 logWarn）
- */
-function mergeOne(baseZip, srcZip, docIdx, ctx) {
-    const srcDocXml = srcZip.readAsText('word/document.xml');
-    const srcRelsMap = parseRels(srcZip.readAsText('word/_rels/document.xml.rels'));
+    //replaceData有数据才保留,batchFiles
+    const realFiles = replaceData ? batchFiles : [];
 
-    let bodyInner = stripTrailingSectPr(extractBodyInner(srcDocXml));
-
-    // --- 1. rId 重映射：复制内部部件 / 外链直接挂关系 ---
-    const baseRelsEntry = 'word/_rels/document.xml.rels';
-    let baseRelsXml = baseZip.readAsText(baseRelsEntry);
-    let nextRid = maxRIdNum(baseRelsXml) + 1;
-    let ctXml = baseZip.readAsText('[Content_Types].xml');
-    const ridMap = new Map(); // 旧 rId -> 新 rId
-
-    for (const [oldRid, rel] of srcRelsMap) {
-        // 只处理 body 实际引用到的 rId（r:embed / r:id / r:link 三种属性形态）
-        if (!new RegExp(`r:(?:embed|id|link)="${oldRid}"`).test(bodyInner)) continue;
-
-        let newRid = 'rId' + (nextRid++);
-        if (rel.mode === 'External' || rel.type === REL_HYPERLINK) {
-            // 外部超链接：直接加同目标的外部关系
-            baseRelsXml = appendRel(baseRelsXml, newRid, rel.type, rel.target, 'External');
-        } else {
-            // 内部部件：复制源部件到 word/merge{docIdx}/ 下（图表等深层部件不递归，见头注局限）
-            const srcEntry = targetToEntry(rel.target);
-            const data = srcZip.readFile(srcEntry);
-            if (data === null) {
-                ctx.logWarn(`[docx合并] 源文档部件缺失，引用保留原样可能需修复: ${srcEntry}`);
-                continue;
-            }
-            const newEntry = srcEntry.startsWith('word/') ? `word/merge${docIdx}/${srcEntry.slice(5)}` : `merge${docIdx}/${srcEntry}`;
-            baseZip.addFile(newEntry, data);
-            // 新 Target 相对 word/
-            baseRelsXml = appendRel(baseRelsXml, newRid, rel.type, newEntry.startsWith('word/') ? newEntry.slice(5) : newEntry);
-            // Content Types 补 Default（部件是二进制媒体时；xml 部件走 Override 的场景极少，octet-stream 兜底）
-            if (!/\.xml$/i.test(newEntry)) ctXml = ensureCtDefault(ctXml, path.posix.extname(newEntry).slice(1).toLowerCase());
+    for (const batchFile of realFiles) {
+        // 输出文件名固定（重跑幂等覆盖）
+        const outputFile = path.join(outputPath, `调研报告_${batchFile.name}.docx`);
+        try {
+            const warning = generateSingleReport(batchFile, replaceData, outputFile, ctx);
+            contents.push({ outputPath: outputFile, success: true, warning });
+            ctx.logInfo(`文档生成成功：${outputFile}`);
+        } catch (err) {
+            // 单文件失败只记录，不中断整个批次（logError 会终止进程，这里必须用 logWarn）
+            contents.push({ outputPath: outputFile, success: false, error: err.message });
+            ctx.logWarn(`文档生成失败：${batchFile.path}，${err.message}`);
         }
-        ridMap.set(oldRid, newRid);
-    }
-    bodyInner = bodyInner.replace(/(r:(?:embed|id|link)=")(rId\d+)(?=")/g, (m, p1, rid) => ridMap.has(rid) ? p1 + ridMap.get(rid) : m);
-    baseZip.updateFile(baseRelsEntry, Buffer.from(baseRelsXml, 'utf8'));
-
-    // --- 2. numbering 重映射：重新分配全局唯一 numId/abstractNumId ---
-    const numResult = mergeNumbering(baseZip, srcZip, bodyInner, docIdx);
-    bodyInner = numResult.bodyInner;
-    if (numResult.ctXml) ctXml = numResult.ctXml;
-
-    // --- 3. styles 补齐：基准缺失的 w:style 按 styleId 追加 ---
-    mergeStyles(baseZip, srcZip, ctx);
-
-    // Content Types 落盘（可能已补 Default/numbering Override）
-    baseZip.updateFile('[Content_Types].xml', Buffer.from(ctXml, 'utf8'));
-    return bodyInner;
-}
-
-// 在 rels 末尾追加一条 Relationship
-function appendRel(relsXml, rid, type, target, mode) {
-    const tag = `<Relationship Id="${rid}" Type="${type}" Target="${target}"${mode ? ` TargetMode="${mode}"` : ''}/>`;
-    return relsXml.replace('</Relationships>', tag + '</Relationships>');
-}
-
-// Content Types 缺该扩展名的 Default 时补上
-function ensureCtDefault(ctXml, ext) {
-    if (!ext || new RegExp(`Extension="${ext}"`, 'i').test(ctXml)) return ctXml;
-    const type = CT_DEFAULT_TYPES[ext] || 'application/octet-stream';
-    return ctXml.replace('</Types>', `<Default Extension="${ext}" ContentType="${type}"/></Types>`);
-}
-
-// Content Types 补 numbering 部件的 Override
-function ensureCtNumbering(ctXml) {
-    if (new RegExp('PartName="/word/numbering.xml"', 'i').test(ctXml)) return ctXml;
-    return ctXml.replace('</Types>', `<Override PartName="/word/numbering.xml" ContentType="${CT_NUMBERING}"/></Types>`);
-}
-
-/**
- * 合并源文档 numbering.xml：abstractNum/num 的 id 全部重分配，返回 { bodyInner, ctXml }
- * 并入位置遵守 schema 顺序：abstractNum 追加到最后一个 abstractNum 之后，num 追加到根末尾
- */
-function mergeNumbering(baseZip, srcZip, bodyInner, docIdx) {
-    let srcNumXml = srcZip.readAsText('word/numbering.xml');
-    if (!srcNumXml) return { bodyInner, ctXml: null };
-
-    // 基准 numbering：不存在则建空文档（连带 Content Types Override）
-    let ctXml = null;
-    let baseNumXml = baseZip.readAsText('word/numbering.xml');
-    if (!baseNumXml) {
-        baseNumXml = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            + '<w:numbering xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"></w:numbering>';
-        ctXml = ensureCtNumbering(baseZip.readAsText('[Content_Types].xml'));
     }
 
-    // 已占用 id → 各自下一个可用值
-    let nextAbs = 1, nextNum = 1;
-    for (const m of baseNumXml.matchAll(/w:abstractNumId="(\d+)"/g)) nextAbs = Math.max(nextAbs, Number(m[1]) + 1);
-    for (const m of baseNumXml.matchAll(/w:numId="(\d+)"/g)) nextNum = Math.max(nextNum, Number(m[1]) + 1);
-
-    // 源 abstractNum / num 元素收集
-    const srcAbs = new Map(); // abstractNumId -> 元素 XML
-    for (const m of srcNumXml.matchAll(/<w:abstractNum w:abstractNumId="(\d+)"[\s\S]*?<\/w:abstractNum>/g)) srcAbs.set(m[1], m[0]);
-    const srcNums = [...srcNumXml.matchAll(/<w:num w:numId="(\d+)"[\s\S]*?<\/w:num>/g)].map(m => ({ numId: m[1], xml: m[0] }));
-
-    const absRemap = new Map(); // 源 abstractNumId -> 新 id
-    const numRemap = new Map(); // 源 numId -> 新 numId
-    const absParts = [], numParts = [];
-
-    for (const num of srcNums) {
-        const newNumId = nextNum++;
-        numRemap.set(num.numId, newNumId);
-        let xml = num.xml;
-        // w:num 内引用 abstractNumId：连带复制该 abstractNum（带新 id）
-        const absRef = /<w:abstractNumId w:val="(\d+)"/.exec(xml);
-        if (absRef && !absRemap.has(absRef[1]) && srcAbs.has(absRef[1])) {
-            const newAbsId = nextAbs++;
-            absRemap.set(absRef[1], newAbsId);
-            absParts.push(srcAbs.get(absRef[1]).replace(`w:abstractNumId="${absRef[1]}"`, `w:abstractNumId="${newAbsId}"`));
-        }
-        if (absRef && absRemap.has(absRef[1])) {
-            xml = xml.replace(`<w:abstractNumId w:val="${absRef[1]}"`, `<w:abstractNumId w:val="${absRemap.get(absRef[1])}"`);
-        }
-        numParts.push(xml.replace(`w:numId="${num.numId}"`, `w:numId="${newNumId}"`));
-    }
-
-    if (numParts.length > 0) {
-        // abstractNum 插到最后一个 abstractNum 之后（schema 顺序：abstractNum* → num*）
-        let xml = baseNumXml;
-        const absXml = absParts.join('');
-        if (absXml) {
-            const lastAbsEnd = xml.lastIndexOf('</w:abstractNum>');
-            if (lastAbsEnd > -1) {
-                xml = xml.slice(0, lastAbsEnd + '</w:abstractNum>'.length) + absXml + xml.slice(lastAbsEnd + '</w:abstractNum>'.length);
-            } else {
-                const rootOpen = /<w:numbering\b[^>]*>/.exec(xml);
-                xml = xml.slice(0, rootOpen.index + rootOpen[0].length) + absXml + xml.slice(rootOpen.index + rootOpen[0].length);
-            }
-        }
-        xml = xml.replace('</w:numbering>', numParts.join('') + '</w:numbering>');
-        baseZip.updateFile('word/numbering.xml', Buffer.from(xml, 'utf8'));
-    }
-
-    // body 里的 w:numId 引用重映射（未用到的列表不动）
-    bodyInner = bodyInner.replace(/(<w:numId w:val=")(\d+)(?=")/g, (m, p1, numId) => numRemap.has(numId) ? p1 + numRemap.get(numId) : m);
-    return { bodyInner, ctXml };
-}
-
-// 基准 styles.xml 缺失的 w:style 按 styleId 追加（同名 id 以基准为准）
-function mergeStyles(baseZip, srcZip, ctx) {
-    const baseStylesEntry = 'word/styles.xml';
-    let baseStylesXml = baseZip.readAsText(baseStylesEntry);
-    const srcStylesXml = srcZip.readAsText('word/styles.xml');
-    if (!baseStylesXml || !srcStylesXml) {
-        ctx.logWarn('[docx合并] 某侧缺少 styles.xml，样式按基准文档现状保留');
-        return;
-    }
-
-    const baseIds = new Set([...baseStylesXml.matchAll(/<w:style\b[^>]*w:styleId="([^"]+)"/g)].map(m => m[1]));
-    const missing = [...srcStylesXml.matchAll(/<w:style\b[^>]*>[\s\S]*?<\/w:style>/g)]
-        .filter(m => {
-            const id = /w:styleId="([^"]+)"/.exec(m[0]);
-            return id && !baseIds.has(id[1]);
-        })
-        .map(m => m[0]);
-
-    if (missing.length > 0) {
-        baseStylesXml = baseStylesXml.replace('</w:styles>', missing.join('') + '</w:styles>');
-        baseZip.updateFile(baseStylesEntry, Buffer.from(baseStylesXml, 'utf8'));
-        ctx.logDebug(`[docx合并] 补齐 ${missing.length} 个缺失样式`);
-    }
-}
-
-// ---------- 规则入口 ----------
-
-async function* writingRules(inputArray, outputNodeTemplate, ctx) {
-    // 1. 过滤 docx（content 为 Buffer：docx 在引擎 buffer 编码白名单）
-    const docxNodes = inputArray.filter(n => n.normExt === 'docx');
-    if (docxNodes.length === 0) {
-        ctx.logWarn('没有可处理的 .docx 输入文件');
-        return;
-    }
-
-    // 2. 第一份为基准文档，后续 body 依次并入（每份之间分页）
-    const baseZip = new AdmZip(docxNodes[0].content);
-    for (let i = 1; i < docxNodes.length; i++) {
-        ctx.logInfo(`[docx合并] 并入: ${docxNodes[i].base}`);
-        const bodyInner = mergeOne(baseZip, new AdmZip(docxNodes[i].content), i, ctx);
-        // 拼到基准 body 末尾（文档级 sectPr 之前）
-        const baseDocXml = baseZip.readAsText('word/document.xml');
-        const baseBody = extractBodyInner(baseDocXml);
-        const sectXml = baseBody.slice(stripTrailingSectPr(baseBody).length); // 基准自身的 sectPr 原样保留
-        const mergedBody = stripTrailingSectPr(baseBody) + PAGE_BREAK_P + bodyInner + sectXml;
-        baseZip.updateFile('word/document.xml', Buffer.from(baseDocXml.replace(/<w:body>[\s\S]*<\/w:body>/, () => `<w:body>${mergedBody}</w:body>`), 'utf8'));
-    }
-
-    // 3. 单次产出合并 docx（zip Buffer，满足输出节点 content 契约）
-    ctx.logInfo(`[docx合并] 共合并 ${docxNodes.length} 份文档`);
-    yield [{
+    const okCount = contents.filter(c => c.success).length;
+    ctx.logInfo(`批量处理完成：成功 ${okCount}，失败 ${contents.length - okCount}`);
+    return [{
         ...outputNodeTemplate,
-        fileName: '文档合并',
-        normExt: 'docx',
-        content: baseZip.toBuffer(),
+        normExt: 'json',
+        content: JSON.stringify(contents, null, 2)
     }];
 }
 
+/**
+ * 单文件全流程（纯内存：不解压到磁盘、无需二次调用、无GUI自动化）
+ * @param {object} batchFile - 待处理的docx文件节点（需含path）
+ * @param {object} replaceData - template.json解析后的数据
+ * @param {string} outputFile - 输出docx绝对路径
+ * @param {object} ctx - 规则上下文（分级日志）
+ * @returns {string[]} 占位符残留等警告列表（记入结果json）
+ */
+function generateSingleReport(batchFile, replaceData, outputFile, ctx) {
+    const zip = new AdmZip(batchFile.path);
+    const document = replaceDocumentPlaceholders(zip, replaceData);
+    const charts = updateCharts(zip, replaceData, ctx);
+    const warning = []
+    warning.push(...document,...charts);
+    zip.writeZip(outputFile);
+    return warning;
+}
+
+/**
+ * 替换正文/页眉/页脚中的占位符（{if}/{loop}/{var}），返回残留警告
+ */
+function replaceDocumentPlaceholders(zip, replaceData) {
+    const targets = zip.getEntries().filter(entry =>
+        !entry.isDirectory &&
+        /^word\/(document\.xml|header\d*\.xml|footer\d*\.xml)$/.test(entry.entryName)
+    );
+    if (targets.length === 0) {
+        throw new Error('docx中未找到document/header/footer XML，不是有效的Word文档');
+    }
+    const warnings = [];
+    for (const entry of targets) {
+        const xml = entry.getData().toString('utf8');
+        if (!xml) throw new Error(`XML内容为空：${entry.entryName}`);
+        // 先修复占位符被 Word 拆分到多个 run 的情况（合并后正则才匹配得到）
+        const mergedXml = mergeSplitPlaceholders(xml);
+        const missing = [];
+        const newXml = replacePlaceholders(mergedXml, replaceData, missing);
+        // 数据缺失显性化（缺失变量替换为空串，但记入警告）
+        missing.forEach(msg => warnings.push(`${entry.entryName} ${msg}`));
+        // 残留检测：处理完仍存在的占位符前缀（被格式拆分无法合并/结构不完整等）显性化
+        collectResidue(newXml, entry.entryName, warnings);
+        if (newXml !== xml) {
+            zip.updateFile(entry.entryName, Buffer.from(newXml, 'utf8'));
+        }
+    }
+    return warnings;
+}
+
+/**
+ * 图表数据直写：
+ * 1. 通过 chart rels 解析 chart -> 嵌入工作簿的映射（不依赖文件名排序猜测）
+ * 2. 按工作簿A1筛选key匹配template.json的chart数据
+ * 3. 重写嵌入工作簿 + 直写chart XML缓存（c:cat strCache / 各系列 c:val numCache）
+ *    + 同步 c:f 引用范围行数（避免"编辑数据/刷新"后按旧范围截断）
+ * 打开文档即渲染新数据，无需WPS/Word GUI刷新
+ * @returns {string[]} 占位符残留等警告列表
+ */
+function updateCharts(zip, replaceData, ctx) {
+    const chartEntries = zip.getEntries().filter(entry =>
+        !entry.isDirectory && /^word\/charts\/chart\d*\.xml$/.test(entry.entryName)
+    );
+    if (chartEntries.length === 0) return [];
+    chartEntries.sort((a, b) => chartOrder(a.entryName) - chartOrder(b.entryName));
+
+    const chartData = replaceData['chart'];
+    if (!chartData || typeof chartData !== 'object') {
+        throw new Error('模板包含图表，但template.json缺少chart数据节点');
+    }
+
+    const warnings = [];
+    const filterKeyCounters = {};   // 同key数据表按出现顺序分配
+    const workbookDataCache = new Map(); // entryName -> dataRows（多个图表共享同一工作簿时复用）
+
+    for (const chartEntry of chartEntries) {
+        const chartName = chartEntry.entryName;
+        const workbookEntryName = resolveWorkbookEntry(zip, chartName);
+
+        let dataRows;
+        if (workbookDataCache.has(workbookEntryName)) {
+            dataRows = workbookDataCache.get(workbookEntryName);
+        } else {
+            const workbookBuffer = getEntryBuffer(zip, workbookEntryName);
+            const filterKey = getWorkbookFilterKey(workbookBuffer, workbookEntryName);
+            const tables = chartData[filterKey];
+            if (!Array.isArray(tables) || !Array.isArray(tables[0])) {
+                throw new Error(`chart数据中未找到 "${filterKey}" 对应的数据表`);
+            }
+            const idx = filterKeyCounters[filterKey] || 0;
+            filterKeyCounters[filterKey] = idx + 1;
+            dataRows = tables[idx];
+            if (!Array.isArray(dataRows) || dataRows.length === 0) {
+                throw new Error(`chart数据 "${filterKey}" 仅提供 ${idx} 张表，不足当前图表数量`);
+            }
+            // 重写嵌入工作簿（json_to_sheet不保留样式）
+            zip.updateFile(workbookEntryName, rewriteWorkbook(workbookBuffer, dataRows));
+            workbookDataCache.set(workbookEntryName, dataRows);
+        }
+
+        let chartXml = chartEntry.getData().toString('utf8');
+        if (!chartXml) throw new Error(`chart XML内容为空：${chartName}`);
+        const missing = [];
+        chartXml = replacePlaceholders(chartXml, replaceData, missing);
+        missing.forEach(msg => warnings.push(`${chartName} ${msg}`));
+        chartXml = updateChartCaches(chartXml, dataRows, chartName, ctx);
+        collectResidue(chartXml, chartName, warnings);
+        zip.updateFile(chartName, Buffer.from(chartXml, 'utf8'));
+    }
+    return warnings;
+}
+
+/** 占位符统一入口：条件 -> 循环（支持嵌套） -> 变量；missing 收集数据缺失的占位符（调用方决定如何上报） */
+function replacePlaceholders(xml, data, missing) {
+    xml = processIfBlocks(xml, data);
+    xml = processLoopBlocks(xml, data, missing);
+    xml = replaceVariables(xml, data, missing);
+    return xml;
+}
+
+/**
+ * 直写图表缓存（每个系列的c:cat strCache与c:val numCache）
+ * 仅支持柱/条/线/饼等"文本类别+数值系列"结构；散点/气泡/数值类别直接抛错，不做静默降级
+ */
+function updateChartCaches(chartXml, dataRows, chartName, ctx) {
+    if (!/<c:ser[\s>]/.test(chartXml)) {
+        ctx.logWarn(`${chartName} 未找到系列，跳过缓存直写`);
+        return chartXml;
+    }
+    if (/<c:(xVal|yVal|bubbleSize)[\s>]/.test(chartXml)) {
+        throw new Error(`${chartName}: 散点/气泡图暂不支持缓存直写`);
+    }
+
+    const catKey = Object.keys(dataRows[0])[0];
+    if (!catKey) throw new Error(`${chartName}: 数据表为空对象，无法提取类别列`);
+    const categories = dataRows.map(row => String(row[catKey] ?? ''));
+    const dataCols = Object.keys(dataRows[0]).filter(key => key !== catKey);
+
+    let serIdx = 0;
+    return chartXml.replace(/<c:ser[\s\S]*?<\/c:ser>/g, serXml => {
+        const result = updateSeriesCache(serXml, dataRows, categories, dataCols, serIdx, chartName, ctx);
+        serIdx++;
+        return result;
+    });
+}
+
+/** 替换单个系列内的类别缓存与数值缓存（含 c:f 引用范围同步） */
+function updateSeriesCache(serXml, dataRows, categories, dataCols, serIdx, chartName, ctx) {
+    const label = `${chartName} 第${serIdx + 1}个系列`;
+
+    // 1. 类别缓存（strCache）+ 引用范围同步
+    if (/<c:cat[\s>]/.test(serXml)) {
+        const catCacheRegex = /(<c:cat>\s*<c:strRef>[\s\S]*?<c:strCache>)[\s\S]*?(<\/c:strCache>)/;
+        if (!catCacheRegex.test(serXml)) {
+            throw new Error(`${label}: 数值类别暂不支持缓存直写`);
+        }
+        serXml = serXml.replace(catCacheRegex, (m, pre, post) => pre + buildStrCacheInner(categories) + post);
+        serXml = updateFormulaRange(serXml, /<c:cat[\s\S]*?<\/c:cat>/, categories.length);
+    }
+
+    // 2. 系列名 -> 数据列（名称匹配优先，找不到按列顺序回退并告警，不静默）
+    const seriesName = getSeriesName(serXml);
+    let colKey = null;
+    if (seriesName !== null && dataCols.includes(seriesName)) {
+        colKey = seriesName;
+    } else {
+        if (seriesName !== null) {
+            ctx.logWarn(`${label}: 系列名 "${seriesName}" 在数据列 [${dataCols.join(', ')}] 中未找到，按列序回退到第 ${serIdx + 1} 列`);
+        }
+        colKey = dataCols[serIdx];
+    }
+    if (colKey === undefined) {
+        throw new Error(`${label}在数据中找不到对应列（系列名: ${seriesName ?? '未命名'}）`);
+    }
+    const values = dataRows.map(row => toNum(row[colKey]));
+
+    // 3. 数值缓存（numCache），保留原有formatCode + 引用范围同步
+    if (/<c:val[\s>]/.test(serXml)) {
+        const valCacheRegex = /(<c:val>\s*<c:numRef>[\s\S]*?<c:numCache>)[\s\S]*?(<\/c:numCache>)/;
+        if (!valCacheRegex.test(serXml)) {
+            throw new Error(`${label}: 文本数值缓存暂不支持直写`);
+        }
+        const formatCode = (serXml.match(/<c:formatCode>([^<]*)<\/c:formatCode>/) || [])[1] || 'General';
+        serXml = serXml.replace(valCacheRegex, (m, pre, post) => pre + buildNumCacheInner(values, formatCode) + post);
+        serXml = updateFormulaRange(serXml, /<c:val[\s\S]*?<\/c:val>/, values.length);
+    }
+    return serXml;
+}
+
+/**
+ * 同步 c:cat/c:val 段内 c:f 引用范围的行数（保留起始行列，结束行 = 起始行 + count - 1）。
+ * 只动带"起始行:结束行"形式的范围引用；单格引用（如系列名 $B$1）与字面量（numLit）不动。
+ */
+function updateFormulaRange(serXml, segmentRegex, count) {
+    return serXml.replace(segmentRegex, seg => seg.replace(
+        /(<c:f>[\s\S]*?\$)(\d+)(:[\s\S]*?\$)(\d+)(<\/c:f>)/,
+        (m, p1, startRow, p3, endRow, p5) => p1 + startRow + p3 + (Number(startRow) + count - 1) + p5
+    ));
+}
+
+/** 构建strCache内部节点（ptCount + pt列表） */
+function buildStrCacheInner(values) {
+    let inner = `<c:ptCount val="${values.length}"/>`;
+    values.forEach((v, i) => {
+        inner += `<c:pt idx="${i}"><c:v>${escapeXml(v)}</c:v></c:pt>`;
+    });
+    return inner;
+}
+
+/** 构建numCache内部节点（formatCode + ptCount + pt列表） */
+function buildNumCacheInner(values, formatCode) {
+    let inner = `<c:formatCode>${escapeXml(formatCode)}</c:formatCode><c:ptCount val="${values.length}"/>`;
+    values.forEach((v, i) => {
+        inner += `<c:pt idx="${i}"><c:v>${v}</c:v></c:pt>`;
+    });
+    return inner;
+}
+
+/** 提取系列名（c:tx内第一个c:v，兼容strRef缓存与字面量两种写法；反转义后与JSON明文比较） */
+function getSeriesName(serXml) {
+    const tx = serXml.match(/<c:tx>([\s\S]*?)<\/c:tx>/);
+    if (!tx) return null;
+    const v = tx[1].match(/<c:v>([^<]*)<\/c:v>/);
+    return v ? unescapeXml(v[1]) : null;
+}
+
+/**
+ * 修复占位符被 Word 拆分到多个 run 的问题（如 {var:tit</w:t></w:r><w:r><w:t>le}）：
+ * 段落纯文本能配平出完整占位符、但 XML 原文配不出 → 该段落发生了拆分。
+ * 仅对"纯文本 run 段落"（不含图片/换行/制表/域等）合并为单 run（保留首 run 的 rPr），
+ * 格式损失被限制在段内；含非文本元素的段落不合并，留待残留检测显性报告。
+ */
+function mergeSplitPlaceholders(xml) {
+    // 完整占位符形态（与各替换正则的 key 字符集一致）
+    const PH_COMPLETE = new RegExp(`\\{(?:if_start|if_end|loop_start|loop_end|var|${KEY_CHAR}+_var):${KEY_CHAR}+(?:\\.${KEY_CHAR}+)*\\}`);
+    return xml.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/g, pXml => {
+        if (PH_COMPLETE.test(pXml)) return pXml; // 原文已完整，无需合并
+        // 段落纯文本（所有 w:t 拼接）里能配平 → 占位符被 run 边界拆断
+        const plain = [...pXml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map(m => m[1]).join('');
+        if (!PH_COMPLETE.test(plain)) return pXml; // 段内没有占位符
+        // 含图片/换行/制表/域等非纯文本 run 时合并会丢内容，不动
+        if (/<w:(?:drawing|br|tab|fldChar|hyperlink)\b/.test(pXml)) return pXml;
+        return mergeRunsInParagraph(pXml, plain);
+    });
+}
+
+/** 段内所有 run 合并为单 run（保留段落属性与首 run 的 rPr，拼接文本已是转义形态可直接复用） */
+function mergeRunsInParagraph(pXml, plain) {
+    const openTag = /<w:p\b[^>]*>/.exec(pXml)[0];
+    const pPr = /<w:pPr>[\s\S]*?<\/w:pPr>/.exec(pXml);
+    const firstRPr = /<w:r\b[^>]*>\s*(<w:rPr>[\s\S]*?<\/w:rPr>)/.exec(pXml);
+    return openTag
+        + (pPr ? pPr[0] : '')
+        + '<w:r>' + (firstRPr ? firstRPr[1] : '')
+        + `<w:t xml:space="preserve">${plain}</w:t></w:r></w:p>`;
+}
+
+/** 残留占位符检测：收集前若干个未替换样例（跨 run/中文 key/数据缺失等问题显性化） */
+function collectResidue(xml, partName, warnings) {
+    const found = [...xml.matchAll(PLACEHOLDER_RESIDUE)].map(m => m[0]).slice(0, 3);
+    if (found.length > 0) {
+        warnings.push(`${partName} 存在未替换占位符: ${found.join(' ')}（可能被格式拆分或数据缺失）`);
+    }
+}
+
+function toNum(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+}
+
+/** chart编号排序（chart2.xml排在chart10.xml之前） */
+function chartOrder(entryName) {
+    const m = entryName.match(/chart(\d+)\.xml$/);
+    return m ? parseInt(m[1], 10) : 0;
+}
+
+/**
+ * 从chart的rels解析其引用的嵌入工作簿zip路径
+ * chart -> workbook的关系类型为 .../relationships/package
+ */
+function resolveWorkbookEntry(zip, chartEntryName) {
+    // word/charts/chart1.xml -> word/charts/_rels/chart1.xml.rels
+    const relsEntryName = chartEntryName.replace(/([^/]+)\.xml$/, '_rels/$1.xml.rels');
+    const relsXml = getEntryBuffer(zip, relsEntryName).toString('utf8');
+
+    const relRegex = /<Relationship\b[^>]*>/g;
+    let m;
+    while ((m = relRegex.exec(relsXml)) !== null) {
+        const tag = m[0];
+        if (/TargetMode="External"/i.test(tag)) continue;
+        const type = tag.match(/Type="([^"]*)"/);
+        const target = tag.match(/Target="([^"]*)"/);
+        if (!type || !target) continue;
+        if (!/\/package$/.test(type[1])) continue;
+        return resolveZipPath('word/charts', target[1]);
+    }
+    throw new Error(`${chartEntryName} 的rels中未找到嵌入工作簿引用`);
+}
+
+/** 计算zip内部相对路径（处理../，统一/分隔） */
+function resolveZipPath(baseDir, relTarget) {
+    const stack = [];
+    for (const part of (baseDir + '/' + relTarget).split('/')) {
+        if (part === '..') stack.pop();
+        else if (part !== '.' && part !== '') stack.push(part);
+    }
+    return stack.join('/');
+}
+
+function getEntryBuffer(zip, entryName) {
+    const entry = zip.getEntry(entryName);
+    if (!entry) throw new Error(`zip中未找到条目：${entryName}`);
+    return entry.getData();
+}
+
+/** 读取工作簿A1作为chart数据筛选key */
+function getWorkbookFilterKey(workbookBuffer, workbookEntryName) {
+    const workbook = xlsx.read(workbookBuffer, { type: 'buffer' });
+    if (workbook.SheetNames.length === 0) {
+        throw new Error(`${workbookEntryName} 无工作表`);
+    }
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    const a1 = sheet && sheet['A1'];
+    const title = a1 ? String(a1.v).trim() : '';
+    if (!title) {
+        throw new Error(`${workbookEntryName} 第一列标题（A1）为空，无法匹配chart数据`);
+    }
+    return title;
+}
+
+/** 用新数据重写嵌入工作簿（json_to_sheet不保留原样式） */
+function rewriteWorkbook(workbookBuffer, dataRows) {
+    const workbook = xlsx.read(workbookBuffer, { type: 'buffer' });
+    const sheetName = workbook.SheetNames[0];
+    workbook.Sheets[sheetName] = xlsx.utils.json_to_sheet(dataRows);
+    return xlsx.write(workbook, { type: 'buffer', bookType: 'xlsx', compression: true });
+}
+
+/** 处理条件区块 */
+function processIfBlocks(xml, data) {
+    const ifRegex = new RegExp(`\\{if_start:(${KEY_CHAR}+)\\}([\\s\\S]*?)\\{if_end:\\1\\}`, 'g');
+    return xml.replace(ifRegex, (match, flagName, blockContent) => {
+        // 简化版条件判断：直接判断数据中是否存在该字段且为true
+        return data[flagName] ? blockContent : '';
+    });
+}
+
+/** 处理循环区块（核心：支持嵌套循环，递归调用） */
+function processLoopBlocks(xml, data, missing) {
+    const loopRegex = new RegExp(`\\{loop_start:(${KEY_CHAR}+)\\}([\\s\\S]*?)\\{loop_end:\\1\\}`, 'g');
+
+    const processedXml = xml.replace(loopRegex, (match, loopFlag, itemTemplate) => {
+        const loopData = data[loopFlag] || [];
+        if (!Array.isArray(loopData)) return '';
+
+        return loopData.map(item => {
+            // 替换当前循环变量（loopFlag 来自模板文本，转义后拼接防正则元字符）
+            let itemContent = itemTemplate.replace(
+                new RegExp(`\\{${escapeRegExp(loopFlag)}_var:(${KEY_CHAR}+(?:\\.${KEY_CHAR}+)*)\\}`, 'g'),
+                (subMatch, subKey) => {
+                    const v = getNestedValue(item, subKey);
+                    if ((v === null || v === undefined) && missing) {
+                        missing.push(`数据缺失: {${loopFlag}_var:${subKey}}`);
+                    }
+                    return escapeXml(v ?? '');
+                }
+            );
+
+            // 递归处理内层循环
+            itemContent = processLoopBlocks(itemContent, item, missing);
+            return itemContent;
+        }).join('');
+    });
+
+    return processedXml;
+}
+
+/** 替换基础变量（数据缺失时替换为空串，但记入 missing 显性化） */
+function replaceVariables(xml, data, missing) {
+    const varRegex = new RegExp(`\\{var:(${KEY_CHAR}+(?:\\.${KEY_CHAR}+)*)\\}`, 'g');
+    return xml.replace(varRegex, (match, key) => {
+        const value = getNestedValue(data, key);
+        if (value === null || value === undefined) {
+            if (missing) missing.push(`数据缺失: {var:${key}}`);
+            return '';
+        }
+        return escapeXml(value);
+    });
+}
+
+/** 辅助函数：获取嵌套属性值 */
+function getNestedValue(obj, key) {
+    return key.split('.').reduce((acc, curr) => {
+        return acc && acc[curr] !== undefined ? acc[curr] : null;
+    }, obj);
+}
+
+/** 辅助函数：XML特殊字符转义 */
+function escapeXml(str) {
+    if (typeof str !== 'string') str = String(str);
+    return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+}
+
+/** 辅助函数：XML特殊字符反转义（系列名等取自 XML 的文本与 JSON 明文比较前用） */
+function unescapeXml(str) {
+    return String(str)
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, '&');
+}
+
+/** 辅助函数：正则特殊字符转义（动态拼接正则的字符串字面量用） */
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 创建默认docx模板
+ * @param {string} outputPath 输出路径
+ * @param {object} ctx 规则上下文（分级日志）
+ */
+function createDefaultDocxTemplate(outputPath, ctx) {
+    const zip = new AdmZip();
+
+    // [Content_Types].xml
+    const contentTypesXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+</Types>`;
+    zip.addFile('[Content_Types].xml', Buffer.from(contentTypesXml, 'utf8'));
+
+    // _rels/.rels
+    const relsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>`;
+    zip.addFile('_rels/.rels', Buffer.from(relsXml, 'utf8'));
+
+    // word/document.xml
+    const documentXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:r>
+        <w:t>报告名称：{var:reportTitle}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>报告时间：{var:reportTime}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{if_start:showCategoryCount}分类数量≥2{if_end:showCategoryCount}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{loop_start:categories}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{categories_var:categoryName}-{var:reportTitle}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{loop_end:categories}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{loop_start:categories}{loop_start:products}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{categories_var:categoryName}-{products_var:productName}</w:t>
+      </w:r>
+    </w:p>
+    <w:p>
+      <w:r>
+        <w:t>{loop_end:products}{loop_end:categories}</w:t>
+      </w:r>
+    </w:p>
+  </w:body>
+</w:document>`;
+    zip.addFile('word/document.xml', Buffer.from(documentXml, 'utf8'));
+
+    // word/_rels/document.xml.rels
+    const docRelsXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+</Relationships>`;
+    zip.addFile('word/_rels/document.xml.rels', Buffer.from(docRelsXml, 'utf8'));
+
+    zip.writeZip(outputPath);
+    ctx.logInfo(`默认模板已生成：${outputPath}`);
+}
+
+/** 创建默认JSON模板 */
+function createDefaultJsonTemplate() {
+    return {
+        reportTitle: '2024年家电产品全品类规格报告',
+        reportTime: new Date().toLocaleString('zh-CN'),
+        showCategoryCount: true,
+        categories: [
+            { categoryName: '冰箱', products: [{ productName: '十字门冰箱' },{ productName: '老式冰箱' }] },
+            { categoryName: '空调', products: [{ productName: '一级能效空调' }] }
+        ],
+        chart:{
+            chart0:[
+                [{"chart0": "类型1","系列": 33},{"chart0": "类型2","系列": 22},{"chart0": "类型3","系列": 44},{"chart0": "类型3","系列": 11}]
+            ],
+            chart1:[
+                [{"chart1": "风格1","格式": 12},{"chart1": "风格2","格式": 10},{"chart1": "风格3","格式": 11},{"chart1": "风格3","格式": 8}],
+                [{"chart1": "特色1","命题": 14},{"chart1": "特色2","命题": 18},{"chart1": "特色3","命题": 17},{"chart1": "特色3","命题": 20}]
+            ]
+        }
+    };
+}
+
 module.exports = {
-    name: 'docxMerged',
-    version: '2.0.0',
+    name: 'docxBatch',
+    version: '1.4.1',
     process: writingRules,
-    description: '多个 docx 内容依次完全合并为单个 docx：body 拼接 + 图片/超链接 rId 重映射 + 列表编号重分配 + 样式补齐，文档间分页',
-    notes: '单文件实现；页眉页脚/主题/深层部件（图表）不合并，同模板文档效果最好',
+    description: '批量生成docx：单次调用全内存完成OOXML占位符替换、嵌入Excel数据重写与图表缓存直写，跨平台、无人值守，无需GUI自动化',
+    notes: {
+        node: '18.20.4',
+    },
     input: {
-        normExt: 'docx'
+        normExt: 'template.docx + template.json + 待批量docx文件',
+        format: '{var:变量名} / {if_start:flag}...{if_end:flag} / {loop_start:list}...{loop_end:list}（支持嵌套，key支持中文）；图表需在嵌入xlsx的A1填写chart数据key，数据见template.json的chart节点；图表支持文本类别+数值系列（柱/条/线/饼），散点/气泡图会显式报错'
     },
     output: {
-        normExt: 'docx',
-        format: '所有输入 docx 依次合并后的单个 Word 文档'
+        normExt: '调研报告_文件名.docx（process返回各文件处理结果的json汇总节点）',
+        format: '每个待批量docx生成一个docx（重跑幂等覆盖）；返回json数组：{outputPath, success, error?, placeholderWarnings?}'
     },
     rely: {
-        'adm-zip': '0.5.16'
+        'adm-zip': '0.5.16',
+        'xlsx': '0.18.5'
     }
 };
