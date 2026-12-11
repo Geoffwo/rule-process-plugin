@@ -7,8 +7,13 @@
  * 样式保留：读取侧 styles:'cache' 把单元格样式（边框/颜色/字体）、行高、行样式挂进行模型，
  *           写出侧整体搬运行模型（useStyles:true 注册进输出 styles.xml），列宽/隐藏/分级经
  *           columns 透传（含两处 ExcelJS 4.4.0 补丁：Column.fromModel 单参调用、首行 commit 前设列宽），原文件只读
+ * 公式降级：公式单元格（含共享公式克隆）一律取缓存结果值落盘，输出与 Excel 显示值一致；
+ *           原文件只读不丢公式。ExcelJS 流式读取不维护共享公式表，克隆单元格 formula 为空，
+ *           直接搬运会被写侧当字符串渲染成 {"formula":"","result":N} JSON 文本
  * 表头偏移（逻辑偏移映射）：表头未必在第 1 行（前缀标题/备注/空行占位）。读取层自动探测表头物理行号
  *   （或 config.header_row 手动指定）；前缀行原样透传到输出保持原行布局，数据行一律从"表头行之后"开始。
+ *   探测穷尽（窗口耗尽/手动行号被越过/整个 sheet 行数不足）不抛错：告警一次并降级为该 sheet 整体
+ *   原样透传（不追加列、不做映射，样式/列宽照常保留），流程继续。
  * 与 01-合并sheet.js、02-唯一结算号.js 同目录（ruleDir 根）串行执行
  */
 const path = require('path');
@@ -35,15 +40,25 @@ Column.fromModel = function (a, b) {
 };
 
 const ExcelJS = require('exceljs');
+const { Types: CellTypes } = require('exceljs/lib/doc/cell'); // 单元格模型类型枚举（引擎外补丁/净化用）
 
 // 配置集中对象
 const config = {
-    main_file: '05',                    // 主文件名匹配关键字（前缀匹配，容忍时间戳后缀）
+    main_file: '31',                    // 主文件名匹配关键字（前缀匹配，容忍时间戳后缀）
     main_key_headers: ['唯一就诊标识','医院项目编码'],           // 主文件组合键列名（多列联合唯一；单列即普通唯一键）
     map_file: '01',           // 映射文件名匹配关键字（前缀匹配）
     map_key_headers: ['就诊流水号','医院项目编码'],             // 映射表组合键列名（与主文件组合键一一对应、同序）
     map_value_headers: ['是否已退回','退回文件来源'],               // 映射表中追加到主文件行尾的取值列（可多列，按序追加）
-    output_file: '05.血氧饱和度监测收费总时长超医嘱执行时间'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '05.血氧饱和度监测收费总时长超医嘱执行时间'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '07.血清天门冬氨酸氨基转移酶测定、血清丙氨酸氨基转移酶测定单日支付大于1次1'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '09.通过计算的方式得出间接胆红素收取血清间接胆红素测定干化学法费用-住院'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '10.无医嘱收单穴位埋针治疗费用'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '11.无医嘱收隔物灸法费用'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '26.开展“精神科监护”同时收取“精神病护理”费'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '28.开展“心理治疗(个体、家庭、团体)”时同时收取“心理咨询”费'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '29.鼻饲管置管住院期间大于1'+'-追加来源'+'.xlsx',      // 输出文件名
+    // output_file: '30.住院期间收取糖化血红蛋白测定色谱法大于1'+'-追加来源'+'.xlsx',      // 输出文件名
+    output_file: '31.收取床位费超实际住院天数'+'-追加来源'+'.xlsx',      // 输出文件名
     header_row: 0,                               // 表头物理行号（1-based）；0=自动探测
     header_scan_rows: 20,                        // 自动探测窗口：前 N 行内找包含全部必需列名的行
     log_every: 10000                             // 进度日志间隔行数
@@ -86,6 +101,9 @@ async function writingRules(inputArray, outputNodeTemplate, ctx) {
     const stats = await streamMapXlsx(mainFile.path, outputPath, mapStats.map);
 
     console.log(`映射完成: 主文件共 ${stats.totalRows} 行，命中追加 ${stats.matchedRows} 行，未命中留空 ${stats.unmatchedRows} 行（空键 ${stats.emptyKeyRows}，行尾截断补齐 ${stats.paddedRows} 行）`);
+    if (stats.noHeaderSheets.length) {
+        console.log(`未探测到表头的 sheet（原样透传未做映射）: ${stats.noHeaderSheets.join('、')}`);
+    }
     console.log(`输出文件: ${outputPath}`);
 
     return [{
@@ -103,7 +121,8 @@ async function writingRules(inputArray, outputNodeTemplate, ctx) {
             unmatchedRows: stats.unmatchedRows,
             emptyKeyRows: stats.emptyKeyRows,
             paddedRows: stats.paddedRows,
-            sheets: Object.entries(stats.sheetRows).map(([name, s]) => ({ sheet: name, headerRow: (stats.headerRows && stats.headerRows[name]) || 1, rows: s.rows, matched: s.matched })),
+            noHeaderSheets: stats.noHeaderSheets,
+            sheets: Object.entries(stats.sheetRows).map(([name, s]) => ({ sheet: name, headerRow: (stats.headerRows && stats.headerRows[name]) ?? null, rows: s.rows, matched: s.matched })),
             output: { file: config.output_file, path: outputPath, rows: stats.totalRows }
         }, null, 2)
     }];
@@ -113,7 +132,7 @@ async function writingRules(inputArray, outputNodeTemplate, ctx) {
  * 全量加载映射表（只读第一个 sheet）为 Map：组合键（多列 trim 后 \u0001 连接）→ 值数组
  * 重复键：首次出现优先（保留先到值，计入 dupKeys 统计）；任一键列为空视为键不完整跳过
  * @param {string} mapPath 映射文件路径
- * @returns {Promise<{map:Map, mapRows:number, dupKeys:number, emptyKeys:number}>}
+ * @returns {Promise<{map:Map, mapRows:number, dupKeys:number, emptyKeys:number, headerRow:number|null}>}
  */
 async function loadMapping(mapPath) {
     const map = new Map(); // key → 值数组（与 config.map_value_headers 同序）
@@ -163,6 +182,12 @@ async function loadMapping(mapPath) {
         }));
     }, [...config.map_key_headers, ...config.map_value_headers], 'first'); // 只在第 1 个 sheet 探测表头
 
+    // 映射表无表头：降级为空映射（主文件所有行不命中，照常追加空列），不中断流程
+    if (readRet.noHeaderSheets && readRet.noHeaderSheets.length) {
+        console.log(`[警告] 映射表【${path.basename(mapPath)}】未探测到表头，映射视为空表（主文件所有行不命中留空）`);
+        stats.headerRow = null;
+        return stats;
+    }
     if (stats.mapRows === 0) throw new Error(`映射表【${mapPath}】第一个 sheet 无数据行`);
     stats.headerRow = Object.values(readRet.headerRows)[0] || 1; // 第 1 个 sheet 的表头物理行号
     return stats;
@@ -173,10 +198,10 @@ async function loadMapping(mapPath) {
  * @param {string} inputPath 主文件路径
  * @param {string} outputPath 输出文件路径
  * @param {Map} map 映射 Map：键 → 值数组
- * @returns {Promise<{totalRows:number, matchedRows:number, unmatchedRows:number, emptyKeyRows:number, sheetRows:object}>}
+ * @returns {Promise<{totalRows:number, matchedRows:number, unmatchedRows:number, emptyKeyRows:number, sheetRows:object, noHeaderSheets:string[]}>}
  */
 async function streamMapXlsx(inputPath, outputPath, map) {
-    const stats = { totalRows: 0, matchedRows: 0, unmatchedRows: 0, emptyKeyRows: 0, paddedRows: 0, sheetRows: {} };
+    const stats = { totalRows: 0, matchedRows: 0, unmatchedRows: 0, emptyKeyRows: 0, paddedRows: 0, sheetRows: {}, noHeaderSheets: [] };
     const sheetStats = new Map(); // sheetName -> { rows, matched }
     const columnSetSheets = new Set(); // sheetName -> 已透传列宽（每 sheet 一次性）
     let mainKeyIdxList = null; // 主文件组合键列索引数组（每个 sheet 表头解析后更新）
@@ -198,11 +223,23 @@ async function streamMapXlsx(inputPath, outputPath, map) {
             if (colDefs.length) sheet.columns = colDefs;
         }
 
-        // 行写出：整体搬运读取侧行模型（值+行高+单元格/行样式），无模型的空行退回纯值写出
+        // 行写出：整体搬运读取侧行模型（值+行高+单元格/行样式），无模型的空行退回纯值写出。
+        // 共享公式克隆净化：克隆单元格 <f t="shared" si="N"/>（公式文本在 master 单元格，Excel 只显示
+        // 缓存值）被 ExcelJS 读成 {formula:'', result}，formula 空字符串是 falsy，Value.getType 判为
+        // JSON 值并 JSON.stringify 成文本（输出单元格变成 {"formula":"","result":12} 字符串）。
+        // 此处降级为缓存结果（与 Excel 显示一致）；真公式（formula 非空）走 Formula 类型正常往返，不处理。
         const writeRow = (appendVals) => {
             const wRow = sheet.getRow(row.number); // 沿用原物理行号，输出行布局与原文件一致
             const model = row.model;               // 空行（无值无行高）时为 null
             if (model) {
+                for (const c of model.cells || []) {
+                    const rv = c && c.rawValue;
+                    if (rv && typeof rv === 'object' && 'result' in rv) {
+                        c.value = rv.result ?? null;
+                        c.type = typeof rv.result === 'number' ? CellTypes.Number : CellTypes.String;
+                        delete c.rawValue;
+                    }
+                }
                 wRow.model = model;
             } else {
                 wRow.values = rowVals;
@@ -273,6 +310,11 @@ async function streamMapXlsx(inputPath, outputPath, map) {
     await writer.commit();
 
     stats.headerRows = readRet.headerRows; // sheetName → 表头物理行号
+    stats.noHeaderSheets = readRet.noHeaderSheets || []; // 无表头降级透传的 sheet
+    // 无表头 sheet 没有 isHeader 事件，不会建 sheetStats 条目，这里补齐以便 result 汇总
+    stats.noHeaderSheets.forEach(n => {
+        if (!sheetStats.has(n)) sheetStats.set(n, { rows: 0, matched: 0 });
+    });
     stats.sheetRows = Object.fromEntries(sheetStats);
     return stats;
 }
@@ -322,7 +364,8 @@ function isHeaderRow(rowVals, expectedHeaders) {
  *        需在 sheet 首个事件时消费——写侧首行 commit 即写出 <cols>）
  * @param {string[]} expectedHeaders 表头探测必需列名
  * @param {'all'|'first'} detectScope 探测范围
- * @returns {Promise<{totalRows:number, headerRows:object}>} headerRows: sheetName → 表头物理行号
+ * @returns {Promise<{totalRows:number, headerRows:object, noHeaderSheets:string[]}>}
+ *          headerRows: sheetName → 表头物理行号；noHeaderSheets: 探测穷尽降级的 sheet 名列表
  */
 async function streamReaderXlsx(path, onRead, expectedHeaders, detectScope = 'all') {
     // 流式读取器
@@ -339,7 +382,8 @@ async function streamReaderXlsx(path, onRead, expectedHeaders, detectScope = 'al
 
     let totalRows = 0;
     let sheetIdx = 0;
-    const headerRows = {}; // sheetName → 表头物理行号
+    const headerRows = {};    // sheetName → 表头物理行号
+    const noHeaderSheets = []; // 探测穷尽降级的 sheet（无表头，整体透传不做映射）
 
     // 逐个 sheet 迭代（每次 await，天然背压）
     for await (const worksheetReader of reader) {
@@ -347,6 +391,7 @@ async function streamReaderXlsx(path, onRead, expectedHeaders, detectScope = 'al
         const sheetName = worksheetReader.name;
         const detect = detectScope === 'all' || sheetIdx === 1;
         let header = null;
+        let noHeader = false;      // 探测穷尽降级：该 sheet 无表头，所有行按前缀透传
         let scanned = 0;          // 自动探测已扫描的候选行数
         const pendingPrefix = []; // 表头确定前的缓冲行（必须缓冲：未命中前无法判定是前缀还是数据）
 
@@ -362,18 +407,44 @@ async function streamReaderXlsx(path, onRead, expectedHeaders, detectScope = 'al
             await onRead({ sheetName, rowVals, row, rowObj: null, isHeader: true, isPrefix: false, columns: worksheetReader.columns });
         };
 
+        // 探测穷尽降级：告警一次，缓冲行与后续行全部按前缀透传（不追加列、不做映射）
+        const emitPrefix = async (row, rowVals) => {
+            await onRead({ sheetName, rowVals, row, rowObj: null, isHeader: false, isPrefix: true, columns: worksheetReader.columns });
+        };
+        const degradeNoHeader = async (currentRow, currentVals, reason) => {
+            noHeader = true;
+            const preview = pendingPrefix.slice(0, 3).map(p => p.rowVals.filter(v => v !== '').join('|')).join(' / ');
+            console.log(`[警告] 【${sheetName}】${reason}，未探测到包含列【${expectedHeaders.join('、')}】的表头行（预览: ${preview || '全空'}），该 sheet 原样透传不做映射；如需映射请在 config.header_row 手动指定表头物理行号`);
+            for (const p of pendingPrefix) {
+                await emitPrefix(p.row, p.rowVals);
+            }
+            pendingPrefix.length = 0;
+            if (currentRow) {
+                await emitPrefix(currentRow, currentVals);
+            }
+        };
+
         // sheet 内逐行迭代（每次 await，天然背压）
         for await (const row of worksheetReader) {
             // row.values[0] 永远是null，是ExcelJS内部占位，slice切掉
             // row.values = [null, "内科", null, "已审核"]
             // slice(1) → ["内科", null, "已审核"]
-            // map后 → ["内科", "", "已审核"]
-            const rowVals = row.values.slice(1).map(v => v ?? '');
+            // 公式单元格值是 {formula, result} 对象（流式读取不解析共享公式表），降级取缓存结果
+            // （与 Excel 显示一致），避免键拼接出 "[object Object]"、写出 JSON 字符串
+            const rowVals = row.values.slice(1).map(v => {
+                if (v && typeof v === 'object' && 'result' in v) return v.result ?? '';
+                return v ?? '';
+            });
 
             if (!header) {
                 // 非探测 sheet：维持旧行为，首行即表头
                 if (!detect) {
                     await emitHeader(row, rowVals);
+                    continue;
+                }
+                // 已降级：所有行按前缀透传
+                if (noHeader) {
+                    await emitPrefix(row, rowVals);
                     continue;
                 }
                 const manual = config.header_row > 0 && row.number === config.header_row;
@@ -384,13 +455,15 @@ async function streamReaderXlsx(path, onRead, expectedHeaders, detectScope = 'al
                     await emitHeader(row, rowVals);
                     continue;
                 }
-                // 探测穷尽：手动指定行号被越过 / 自动窗口耗尽，报错并给前几行预览辅助定位
+                // 探测穷尽：手动指定行号被越过 / 自动窗口耗尽 → 降级透传（不抛错）
                 const exhausted = config.header_row > 0
                     ? row.number > config.header_row
                     : scanned + 1 >= config.header_scan_rows;
                 if (exhausted) {
-                    const preview = pendingPrefix.slice(0, 3).map(p => p.rowVals.filter(v => v !== '').join('|')).join(' / ');
-                    throw new Error(`【${sheetName}】前 ${config.header_scan_rows} 行未探测到包含列【${expectedHeaders.join('、')}】的表头行（预览: ${preview || '全空'}）；请在 config.header_row 手动指定表头物理行号`);
+                    await degradeNoHeader(row, rowVals, config.header_row > 0
+                        ? `手动指定的表头行 ${config.header_row} 未命中`
+                        : `前 ${config.header_scan_rows} 行`);
+                    continue;
                 }
                 scanned++;
                 pendingPrefix.push({ rowVals, row });
@@ -413,13 +486,17 @@ async function streamReaderXlsx(path, onRead, expectedHeaders, detectScope = 'al
             log(totalRows, startTime, config.log_every);
         }
 
-        // 探测模式下整个 sheet 无表头（行数不足或列名缺失）
-        if (detect && !header) {
-            throw new Error(`【${sheetName}】整个 sheet 未探测到表头（必需列【${expectedHeaders.join('、')}】），请检查文件或设置 config.header_row`);
+        // 探测模式下整个 sheet 无表头（行数不足扫描窗口或列名缺失）→ 降级透传（不抛错）；
+        // 已在行内降级过（noHeader）则跳过，避免重复告警
+        if (detect && !header && !noHeader) {
+            await degradeNoHeader(null, null, '整个 sheet 行数不足或列名缺失');
+        }
+        if (noHeader) {
+            noHeaderSheets.push(sheetName);
         }
     }
 
-    return { totalRows, headerRows };
+    return { totalRows, headerRows, noHeaderSheets };
 }
 
 function streamWriterXlsx(path) {
@@ -454,11 +531,12 @@ function streamWriterXlsx(path) {
 }
 
 module.exports = {
+    config, // 供测试等外部调用读取当前任务配置（引擎不使用此字段）
     name: 'xlsx2xlsx',
     version: '1.3.1',
     process: writingRules,
     mode: 'stream', // 主文件流式读写，映射表全量载入 Map，禁止引擎全量读入主文件
-    description: '应用-流式-1.3.0升级-主文件与追加表映射匹配列+追加列（表头偏移探测 + 原始单元格样式/行高/列宽保留）',
+    description: '应用-流式-主文件与追加表映射匹配列+追加列（表头偏移探测 + 原始单元格样式/行高/列宽保留）',
     //disable: true,
     input: {
         normExt: 'xlsx文件 ×2',
